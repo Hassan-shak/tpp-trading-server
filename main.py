@@ -137,7 +137,7 @@ FOMC_DECISION_DAYS_2026 = {
 # ══════════════════════════════════════════════════════════════════════════════
 _TMP_PATH = "/tmp/tpp_v5_session.json"
 
-APP_VERSION = "v14.24"
+APP_VERSION = "v14.25"
 
 # ── v11: boot identity, single-scheduler election, heartbeat ──────────────────
 import uuid as _uuid
@@ -6169,6 +6169,33 @@ def _extract_json_object(text: str) -> dict:
 
 
 _FED_RX = re.compile(r"\b(fed|fomc|warsh|powell|chair|minutes|federal reserve)\b", re.I)
+# v14.25 (Dec 1, Junior): "FOMC Member Bowman speaks" benched a full day because
+# _FED_RX matched the word FOMC. Only MAJOR Fed events bench day trading:
+# FOMC decision/statement/press conference, FOMC minutes, the Chair (Warsh).
+# Powell is no longer Chair. Routine speeches by members/governors/Vice Chairs/regional presidents
+# are normal trading days.
+_FED_MAJOR_RX = re.compile(
+    r"\b(fomc\s+(rate\s+)?(decision|statement|announcement|press\s+conference|minutes)"
+    r"|(interest\s+)?rate\s+decision|policy\s+decision|minutes|press\s+conference"
+    r"|warsh|fed\s+chair|chair(man|woman)?)\b", re.I)
+_FED_CHAIR_RX = re.compile(r"\b(warsh|chair(man|woman)?)\b", re.I)
+_FED_DECISION_RX = re.compile(
+    r"\b(fomc\s+(rate\s+)?(decision|statement|announcement|press\s+conference|minutes)|minutes)\b", re.I)
+_FED_MINOR_RX = re.compile(
+    r"\b(powell|member|members|governor|vice[\s-]+chair\w*|president|regional|bowman|waller|cook|barr|"
+    r"jefferson|miran|kugler|logan|hammack|musalem|goolsbee|kashkari|daly|williams|"
+    r"bostic|schmid|harker|collins|barkin|paulson|anna\s+paulson)\b", re.I)
+
+
+def _is_major_fed_event(ev: str) -> bool:
+    """v14.25: True only for bench-worthy Fed events (see _FED_MAJOR_RX note)."""
+    ev = str(ev or "")
+    _clean = re.sub(r"vice[\s-]+chair\w*", "VICECHAIR", ev, flags=re.I)  # 'Vice Chair' is NOT the Chair
+    if not _FED_MAJOR_RX.search(_clean):
+        return False
+    if _FED_MINOR_RX.search(ev) and not (_FED_CHAIR_RX.search(_clean) or _FED_DECISION_RX.search(_clean)):
+        return False
+    return True
 _DATA_RX = re.compile(r"\b(cpi|ppi|pce|gdp|payroll|nfp|jobs report|retail sales|inflation data)\b", re.I)
 
 
@@ -6179,6 +6206,9 @@ def _scan_week_monday() -> date:
     return d + timedelta(days=7 - d.weekday()) if d.weekday() >= 5 else d - timedelta(days=d.weekday())
 
 
+_fed_event_labels: dict = {}
+
+
 def _fed_event_dates(raw) -> list:
     """v14.19: keep only Fed-event dates. Objects need a Fed event and no
     data-release wording; bare date strings (old format) are dropped if they
@@ -6187,10 +6217,11 @@ def _fed_event_dates(raw) -> list:
     for x in (raw or []):
         if isinstance(x, dict):
             d, ev = str(x.get("date") or ""), str(x.get("event") or "")
-            if len(d) == 10 and _FED_RX.search(ev) and not _DATA_RX.search(ev):
+            if len(d) == 10 and _is_major_fed_event(ev) and not _DATA_RX.search(ev):
                 out.append(d)
+                _fed_event_labels[d] = ev[:80]
             else:
-                log.info(f"week scan: not benching {d} ({ev[:80]}) — not a Fed event")
+                log.info(f"week scan: not benching {d} ({ev[:80]}) — not a MAJOR Fed event")
         elif isinstance(x, str) and len(x) == 10 and x not in CPI_DATES:
             out.append(x)
     return sorted(set(out))
@@ -6215,7 +6246,10 @@ def _week_ahead_scan() -> dict | None:
             f"{', '.join(sorted(set(TICKERS) | set(SWING_TICKERS)))}.\n"
             f"Respond with ONLY a JSON object, no prose:\n"
             f'{{"no_trade_dates": [{{"date": "YYYY-MM-DD", "event": "what Fed event"}}, ...],\n'
-            f"   // ONLY Fed Chair speeches/testimony, FOMC decision days, FOMC minutes.\n"
+            f"   // ONLY Fed Chair (Warsh) speeches/testimony, FOMC decision days, FOMC minutes.\n"
+            f"   // NEVER list speeches by other FOMC members, governors, Vice Chairs or regional\n"
+            f"   // Fed presidents (e.g. Bowman, Waller, Jefferson, Powell — no longer Chair) — routine, normal trading days.\n"
+            f"   // The event text must name the event precisely, e.g. 'Fed Chair Warsh testimony'.\n"
             f"   // NEVER list CPI, PPI, PCE, GDP, jobs or other data-release days here —\n"
             f"   // those are normal trading days for us.\n"
             f' "earnings": ["TICKER:YYYY-MM-DD", ...],   // our tickers only\n'
@@ -6279,7 +6313,8 @@ def _run_week_scan(announce: bool = True):
         )
     send_emergency_dm(
         ("📅 Week-ahead scan done" if announce else "♻️ Week-ahead scan re-run after a restart")
-        + ". Fed no-trade days: " + (", ".join(_new_dates) or "none")
+        + ". Fed no-trade days: " + (", ".join(f"{d} ({_fed_event_labels.get(d, '?')})"
+                                           for d in _new_dates) or "none")
         + " | Earnings blackouts: " + (", ".join(_new_earn) or "none")
         + "\nData-release days (CPI/PPI/etc.) are NOT benched for day trades."
         + "\nUn-bench a scanned day: ALLOW_TRADE_DATES env. Add one: NO_TRADE_DATES env.",
@@ -6341,7 +6376,7 @@ def call_claude(alert_data: dict, session: dict, replay: bool = False, as_of: st
 # entries. A triggered signal posts one "Setup we passed on" line per
 # ticker+direction so members see the system working. Env SILENT_BENCH_DATES
 # (comma list) adds dates; 2026-11-13 is built in (setup rebuild day).
-SILENT_BENCH_DATES = {"2026-11-13"} | {d.strip() for d in
+SILENT_BENCH_DATES = {"2026-11-13", "2026-12-01"} | {d.strip() for d in
                       os.environ.get("SILENT_BENCH_DATES", "").split(",") if d.strip()}
 _QUIET_PASSED: set = set()
 
